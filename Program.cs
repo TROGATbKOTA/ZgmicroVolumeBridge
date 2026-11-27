@@ -16,8 +16,9 @@ namespace ZgmicroVolumeBridge
     internal static class Program
     {
         internal const string AppName = "Zgmicro Volume Bridge";
-        internal const string Version = "1.3.0";
+        internal const string Version = "1.3.1";
         private const string MutexName = "Local\\ZgmicroVolumeBridge.SingleInstance";
+        internal const string ShowSignalName = "Local\\ZgmicroVolumeBridge.ShowSignal";
 
         [STAThread]
         private static void Main(string[] args)
@@ -92,6 +93,13 @@ namespace ZgmicroVolumeBridge
             {
                 if (!createdNew)
                 {
+                    // Another instance is already running. Ask it to surface its tray
+                    // icon and menu instead of only reporting that it is running.
+                    if (SignalExistingInstance())
+                    {
+                        return;
+                    }
+
                     MessageBox.Show(Loc.T("Zgmicro Volume Bridge уже запущен.",
                             "Zgmicro Volume Bridge is already running."), AppName,
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -106,6 +114,22 @@ namespace ZgmicroVolumeBridge
                 AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
                 Application.ThreadException += OnThreadException;
                 Application.Run(new TrayContext());
+            }
+        }
+
+        private static bool SignalExistingInstance()
+        {
+            try
+            {
+                using (EventWaitHandle signal = EventWaitHandle.OpenExisting(ShowSignalName))
+                {
+                    signal.Set();
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -419,9 +443,11 @@ namespace ZgmicroVolumeBridge
         private const string KeyPath = @"Software\ZgmicroVolumeBridge";
         private const string TargetValue = "TargetId";
         private const string ModeValue = "EmulationMode";
+        private const string HideTrayValue = "HideTrayIcon";
 
         private static string _targetId = "";
         private static string _mode = "auto";
+        private static bool _hideTray;
 
         public static string TargetId
         {
@@ -431,6 +457,11 @@ namespace ZgmicroVolumeBridge
         public static string EmulationMode
         {
             get { return _mode; }
+        }
+
+        public static bool HideTrayIcon
+        {
+            get { return _hideTray; }
         }
 
         public static void Init()
@@ -447,6 +478,9 @@ namespace ZgmicroVolumeBridge
                         {
                             _mode = mode.ToLowerInvariant();
                         }
+                        string hideTray = key.GetValue(HideTrayValue) as string;
+                        _hideTray = hideTray == "1" ||
+                                    string.Equals(hideTray, "true", StringComparison.OrdinalIgnoreCase);
                     }
                 }
             }
@@ -469,6 +503,12 @@ namespace ZgmicroVolumeBridge
             }
             _mode = mode.ToLowerInvariant();
             Write(ModeValue, _mode);
+        }
+
+        public static void SetHideTrayIcon(bool hidden)
+        {
+            _hideTray = hidden;
+            Write(HideTrayValue, hidden ? "1" : "0");
         }
 
         public static bool ResolveEmulation(AudioEndpoint endpoint)
@@ -1891,6 +1931,10 @@ namespace ZgmicroVolumeBridge
         private readonly ToolStripMenuItem _emulationOffItem;
         private readonly System.Windows.Forms.Timer _uiTimer;
         private readonly BridgeEngine _engine;
+        private readonly EventWaitHandle _showSignal;
+        private readonly ToolStripMenuItem _hideTrayItem;
+        private volatile bool _showRequested;
+        private bool _trayHiddenByUser;
 
         public TrayContext()
         {
@@ -1929,6 +1973,9 @@ namespace ZgmicroVolumeBridge
             _exitItem = new ToolStripMenuItem();
             _exitItem.Click += OnExit;
 
+            _hideTrayItem = new ToolStripMenuItem();
+            _hideTrayItem.Click += OnHideTray;
+
             _languageItem = new ToolStripMenuItem();
             _russianItem = new ToolStripMenuItem("Русский");
             _englishItem = new ToolStripMenuItem("English");
@@ -1966,6 +2013,7 @@ namespace ZgmicroVolumeBridge
             _menu.Items.Add(_changeIconItem);
             _menu.Items.Add(_resetIconItem);
             _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_hideTrayItem);
             _menu.Items.Add(_exitItem);
 
             _menu.Opening += delegate
@@ -1977,8 +2025,16 @@ namespace ZgmicroVolumeBridge
             _notifyIcon.Icon = _customIcon != null ? _customIcon : _defaultIcon;
             _notifyIcon.Text = Program.AppName;
             _notifyIcon.ContextMenuStrip = _menu;
-            _notifyIcon.Visible = true;
+            _trayHiddenByUser = Settings.HideTrayIcon;
+            _notifyIcon.Visible = !_trayHiddenByUser;
             _notifyIcon.DoubleClick += delegate { ShowStatus(); };
+
+            // A second launch signals this instance to reveal the tray icon
+            // (or the hidden menu) so the app is never stranded in the background.
+            bool createdSignal;
+            _showSignal = new EventWaitHandle(false, EventResetMode.AutoReset,
+                Program.ShowSignalName, out createdSignal);
+            StartShowSignalListener();
 
             _engine = new BridgeEngine();
             _engine.Start();
@@ -1990,8 +2046,62 @@ namespace ZgmicroVolumeBridge
 
             ApplyLanguage();
 
-            Logger.Info("Tray icon shown. Language=" + Loc.Language + ", autostart=" + _autostartItem.Checked +
+            Logger.Info("Tray icon visible=" + _notifyIcon.Visible + ". Language=" + Loc.Language + ", autostart=" + _autostartItem.Checked +
                         (_customIcon != null ? ", custom icon=" + IconPath : ", default icon"));
+        }
+
+        private void StartShowSignalListener()
+        {
+            Thread thread = new Thread(delegate()
+            {
+                while (true)
+                {
+                    try
+                    {
+                        _showSignal.WaitOne();
+                        _showRequested = true;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error("Show signal listener error: " + ex.Message);
+                    }
+                }
+            });
+            thread.IsBackground = true;
+            thread.Name = "ShowSignalListener";
+            thread.Start();
+        }
+
+        private void OnHideTray(object sender, EventArgs e)
+        {
+            ShowTrayIcon(false);
+        }
+
+        private void ShowTrayIcon(bool visible)
+        {
+            _trayHiddenByUser = !visible;
+            Settings.SetHideTrayIcon(!visible);
+            _notifyIcon.Visible = visible;
+            Logger.Info("Tray icon visible=" + visible);
+
+            if (visible)
+            {
+                // Brief balloon so a second launch visibly confirms the icon is back.
+                try
+                {
+                    _notifyIcon.BalloonTipTitle = Program.AppName;
+                    _notifyIcon.BalloonTipText = Loc.T("Значок показан в трее.",
+                        "Tray icon shown.");
+                    _notifyIcon.ShowBalloonTip(2000);
+                }
+                catch
+                {
+                }
+            }
         }
 
         private void ChangeLanguage(string language)
@@ -2021,6 +2131,7 @@ namespace ZgmicroVolumeBridge
             _folderItem.Text = Loc.T("Открыть папку с логом", "Open log folder");
             _changeIconItem.Text = Loc.T("Сменить иконку...", "Change icon...");
             _resetIconItem.Text = Loc.T("Сбросить иконку", "Reset icon");
+            _hideTrayItem.Text = Loc.T("Скрыть значок из трея", "Hide tray icon");
             _exitItem.Text = Loc.T("Выход", "Exit");
             _languageItem.Text = "Язык / Language";
             _russianItem.Checked = Loc.Language == "ru";
@@ -2036,6 +2147,12 @@ namespace ZgmicroVolumeBridge
 
         private void OnUiTick(object sender, EventArgs e)
         {
+            if (_showRequested)
+            {
+                _showRequested = false;
+                ShowTrayIcon(true);
+            }
+
             BridgeSnapshot snapshot = _engine.Snapshot;
             UpdateStatusItem(snapshot);
             UpdateTooltip(snapshot);
