@@ -16,7 +16,7 @@ namespace ZgmicroVolumeBridge
     internal static class Program
     {
         internal const string AppName = "Zgmicro Volume Bridge";
-        internal const string Version = "1.3.1";
+        internal const string Version = "1.3.2";
         private const string MutexName = "Local\\ZgmicroVolumeBridge.SingleInstance";
         internal const string ShowSignalName = "Local\\ZgmicroVolumeBridge.ShowSignal";
 
@@ -797,6 +797,10 @@ namespace ZgmicroVolumeBridge
         public IChannelAudioVolume ChannelControl;
         public int ChannelCount;
         public IAudioSessionEvents Sink;
+        // Core Audio reports 0 (Inactive) for sessions that are not playing. Writing
+        // to those blocks the calling thread for 300-500 ms each on some drivers,
+        // which used to pile up into a multi-second lag when the knob was dragged.
+        public int SessionStateValue;
     }
 
     internal sealed class BridgeSnapshot
@@ -1497,6 +1501,7 @@ namespace ZgmicroVolumeBridge
                     state.ChannelControl = info.ChannelControl;
                     state.ChannelCount = info.ChannelCount;
                     state.UsesChannel = info.ChannelControl != null && info.ChannelCount > 0;
+                    state.SessionStateValue = info.State;
                     _sessions[info.InstanceId] = state;
 
                     RegisterSessionEvents(state);
@@ -1523,6 +1528,7 @@ namespace ZgmicroVolumeBridge
                 state.ChannelControl = info.ChannelControl;
                 state.ChannelCount = info.ChannelCount;
                 state.UsesChannel = info.ChannelControl != null && info.ChannelCount > 0;
+                state.SessionStateValue = info.State;
                 state.ProcessId = info.ProcessId;
                 if (state.Sink == null)
                 {
@@ -1716,6 +1722,19 @@ namespace ZgmicroVolumeBridge
         {
             if (!_emulation)
             {
+                return;
+            }
+
+            // Writing to an idle session costs hundreds of milliseconds on some
+            // drivers, and a dragged knob produces dozens of changes per second.
+            // Skip idle sessions; ScanSessions re-applies the gain as soon as the
+            // session becomes active again.
+            if (state.SessionStateValue == 0)
+            {
+                // Mark as "not yet applied" (-1) instead of pretending it is done,
+                // so the gain is written as soon as the session starts playing.
+                state.AppliedChannelVolume = -1f;
+                state.AppliedVolume = -1f;
                 return;
             }
 

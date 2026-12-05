@@ -489,103 +489,113 @@ namespace ZgmicroVolumeBridge
                 Marshal.ThrowExceptionForHR(hr);
             }
 
-            int count;
-            hr = enumerator.GetCount(out count);
-            if (hr != 0)
+            try
             {
-                Marshal.ThrowExceptionForHR(hr);
-            }
-
-            for (int i = 0; i < count; i++)
-            {
-                IAudioSessionControl control;
-                if (enumerator.GetSession(i, out control) != 0)
+                int count;
+                hr = enumerator.GetCount(out count);
+                if (hr != 0)
                 {
-                    continue;
+                    Marshal.ThrowExceptionForHR(hr);
                 }
 
-                try
+                for (int i = 0; i < count; i++)
                 {
-                    IAudioSessionControl2 control2 = (IAudioSessionControl2)control;
-                    string instanceId;
-                    if (control2.GetSessionInstanceIdentifier(out instanceId) != 0 ||
-                        string.IsNullOrEmpty(instanceId))
+                    IAudioSessionControl control;
+                    if (enumerator.GetSession(i, out control) != 0)
                     {
                         continue;
                     }
 
-                    uint processId;
-                    control2.GetProcessId(out processId);
-
-                    int sessionState;
-                    control.GetState(out sessionState);
-
-                    ISimpleAudioVolume simple = (ISimpleAudioVolume)control;
-                    float volume;
-                    if (simple.GetMasterVolume(out volume) != 0)
-                    {
-                        continue;
-                    }
-
-                    bool mute;
-                    if (simple.GetMute(out mute) != 0)
-                    {
-                        continue;
-                    }
-
-                    IChannelAudioVolume channel = null;
-                    int channelCount = 0;
-                    float[] channelVolumes = null;
                     try
                     {
-                        channel = (IChannelAudioVolume)control;
-                        uint channelTotal;
-                        if (channel.GetChannelCount(out channelTotal) == 0 && channelTotal > 0 && channelTotal <= 64)
+                        IAudioSessionControl2 control2 = (IAudioSessionControl2)control;
+                        string instanceId;
+                        if (control2.GetSessionInstanceIdentifier(out instanceId) != 0 ||
+                            string.IsNullOrEmpty(instanceId))
                         {
-                            channelVolumes = new float[channelTotal];
-                            if (channel.GetAllVolumes(channelTotal, channelVolumes) == 0)
+                            continue;
+                        }
+
+                        uint processId;
+                        control2.GetProcessId(out processId);
+
+                        int sessionState;
+                        control.GetState(out sessionState);
+
+                        ISimpleAudioVolume simple = (ISimpleAudioVolume)control;
+                        float volume;
+                        if (simple.GetMasterVolume(out volume) != 0)
+                        {
+                            continue;
+                        }
+
+                        bool mute;
+                        if (simple.GetMute(out mute) != 0)
+                        {
+                            continue;
+                        }
+
+                        IChannelAudioVolume channel = null;
+                        int channelCount = 0;
+                        float[] channelVolumes = null;
+                        try
+                        {
+                            channel = (IChannelAudioVolume)control;
+                            uint channelTotal;
+                            if (channel.GetChannelCount(out channelTotal) == 0 && channelTotal > 0 && channelTotal <= 64)
                             {
-                                channelCount = (int)channelTotal;
+                                channelVolumes = new float[channelTotal];
+                                if (channel.GetAllVolumes(channelTotal, channelVolumes) == 0)
+                                {
+                                    channelCount = (int)channelTotal;
+                                }
+                                else
+                                {
+                                    channelVolumes = null;
+                                }
                             }
                             else
                             {
-                                channelVolumes = null;
+                                channel = null;
                             }
                         }
-                        else
+                        catch
                         {
                             channel = null;
+                            channelCount = 0;
+                            channelVolumes = null;
                         }
-                    }
-                    catch
-                    {
-                        channel = null;
-                        channelCount = 0;
-                        channelVolumes = null;
-                    }
 
-                    SessionInfo info = new SessionInfo();
-                    info.InstanceId = instanceId;
-                    info.ProcessId = processId;
-                    info.Volume = volume;
-                    info.Mute = mute;
-                    info.State = sessionState;
-                    info.Control = simple;
-                    info.SessionControl = control;
-                    info.ChannelControl = channel;
-                    info.ChannelCount = channelCount;
-                    info.ChannelVolumes = channelVolumes;
-                    result.Add(info);
-                }
-                catch (COMException)
-                {
-                    // Session ended while we were looking at it.
-                }
-                catch (InvalidCastException)
-                {
-                    // Interface not available for this session.
+                        SessionInfo info = new SessionInfo();
+                        info.InstanceId = instanceId;
+                        info.ProcessId = processId;
+                        info.Volume = volume;
+                        info.Mute = mute;
+                        info.State = sessionState;
+                        info.Control = simple;
+                        info.SessionControl = control;
+                        info.ChannelControl = channel;
+                        info.ChannelCount = channelCount;
+                        info.ChannelVolumes = channelVolumes;
+                        result.Add(info);
+                    }
+                    catch (COMException)
+                    {
+                        // Session ended while we were looking at it.
+                    }
+                    catch (InvalidCastException)
+                    {
+                        // Interface not available for this session.
+                    }
                 }
             }
+            finally
+            {
+                // A fresh enumerator is returned on every call. Without this release
+                // its RCW leaks ~3 KB per poll (2 GB after two days of uptime).
+                Marshal.ReleaseComObject(enumerator);
+            }
+
             return result;
         }
 
